@@ -119,7 +119,7 @@ def compute_episode_stats(episode_data: dict[str, list[str] | np.ndarray], featu
             ep_stats[key] = {
                 k: v if k == "count" else np.squeeze(v / 255.0, axis=0) for k, v in ep_stats[key].items()
             }
-        if key =='observation.state' or key =='observation.eepose':
+        if key =='observation.state' or key =='observation.eepose'  or key == 'observation.states.ee_state' or key == "observation.states.joint_state" or key == "observation.states.gripper_state" or key == "action":
             ep_stats[key] = get_feature_stats_quantile(ep_ft_array, axis=axes_to_reduce, keepdims=keepdims)
             
     return ep_stats
