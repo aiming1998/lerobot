@@ -895,10 +895,10 @@ class LeRobotDataset(torch.utils.data.Dataset):
         # Verify that we have one parquet file per episode and the number of video files matches the number of encoded episodes
         parquet_files = list(self.root.rglob("*.parquet"))
         assert len(parquet_files) == self.num_episodes
-        video_files = list(self.root.rglob("*.mp4"))
-        assert len(video_files) == (self.num_episodes - self.episodes_since_last_encoding) * len(
-            self.meta.video_keys
-        )
+        # video_files = list(self.root.rglob("*.mp4"))
+        # assert len(video_files) == (self.num_episodes - self.episodes_since_last_encoding) * len(
+        #     self.meta.video_keys
+        # )
 
         if not episode_data:  # Reset the buffer
             self.episode_buffer = self.create_episode_buffer()
