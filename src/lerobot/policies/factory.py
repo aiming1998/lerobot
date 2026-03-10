@@ -119,6 +119,10 @@ def get_policy_class(name: str) -> type[PreTrainedPolicy]:
         from lerobot.policies.sarm.modeling_sarm import SARMRewardModel
 
         return SARMRewardModel
+    elif name == "sarm_udrm":
+        from lerobot.policies.sarm.modeling_sarm import SARMUDRMRewardModel
+
+        return SARMUDRMRewardModel
     elif name == "groot":
         from lerobot.policies.groot.modeling_groot import GrootPolicy
 

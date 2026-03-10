@@ -113,11 +113,13 @@ class SARMConfig(PreTrainedConfig):
     def __post_init__(self):
         super().__post_init__()
 
+        # Validate annotation_mode
         if self.annotation_mode not in ["single_stage", "dense_only", "dual"]:
             raise ValueError(
                 f"annotation_mode must be 'single_stage', 'dense_only', or 'dual', got {self.annotation_mode}"
             )
 
+        # Configure stages and temporal proportions based on annotation_mode
         if self.annotation_mode == "single_stage":
             # Use task description as stage name, full episode as one stage
             self.num_sparse_stages = 1
@@ -132,11 +134,15 @@ class SARMConfig(PreTrainedConfig):
             self.sparse_subtask_names = ["task"]
             self.sparse_temporal_proportions = [1.0]
 
+        # Initialize input/output features
         self.input_features = {}
         self.output_features = {}
 
         if self.image_key:
-            self.input_features[self.image_key] = PolicyFeature(shape=(480, 640, 3), type=FeatureType.VISUAL)
+            self.input_features[self.image_key] = PolicyFeature(
+                shape=(480, 640, 3),
+                type=FeatureType.VISUAL,
+            )
 
         self.input_features[self.state_key] = PolicyFeature(
             shape=(self.max_state_dim,),
@@ -146,26 +152,33 @@ class SARMConfig(PreTrainedConfig):
         # Update output features based on annotation_mode
         if self.annotation_mode in ["dense_only", "dual"]:
             self.output_features["sparse_stage"] = PolicyFeature(
-                shape=(self.num_frames, self.num_sparse_stages), type=FeatureType.REWARD
+                shape=(self.num_frames, self.num_sparse_stages),
+                type=FeatureType.REWARD,
             )
             self.output_features["sparse_progress"] = PolicyFeature(
-                shape=(self.num_frames, 1), type=FeatureType.REWARD
+                shape=(self.num_frames, 1),
+                type=FeatureType.REWARD,
             )
             dense_stages = self.num_dense_stages or self.num_sparse_stages
             self.output_features["dense_stage"] = PolicyFeature(
-                shape=(self.num_frames, dense_stages), type=FeatureType.REWARD
+                shape=(self.num_frames, dense_stages),
+                type=FeatureType.REWARD,
             )
             self.output_features["dense_progress"] = PolicyFeature(
-                shape=(self.num_frames, 1), type=FeatureType.REWARD
+                shape=(self.num_frames, 1),
+                type=FeatureType.REWARD,
             )
         else:
             self.output_features["sparse_stage"] = PolicyFeature(
-                shape=(self.num_frames, self.num_sparse_stages), type=FeatureType.REWARD
+                shape=(self.num_frames, self.num_sparse_stages),
+                type=FeatureType.REWARD,
             )
             self.output_features["sparse_progress"] = PolicyFeature(
-                shape=(self.num_frames, 1), type=FeatureType.REWARD
+                shape=(self.num_frames, 1),
+                type=FeatureType.REWARD,
             )
 
+        # Sanity checks
         if self.max_rewind_steps >= self.n_obs_steps:
             raise ValueError(
                 f"max_rewind_steps ({self.max_rewind_steps}) must be less than n_obs_steps ({self.n_obs_steps})"
@@ -179,8 +192,36 @@ class SARMConfig(PreTrainedConfig):
         ):
             raise ValueError(f"num_dense_stages must be at least 2, got {self.num_dense_stages}")
 
+
+@PreTrainedConfig.register_subclass("sarm_udrm")
+@dataclass
+class SARMUDRMConfig(SARMConfig):
+    """Config for SARM-UDRM (Unified Differential Reward Model).
+
+    Uses a **causal** observation window: only history frames + current frame.
+    No future frames, no rewind augmentation.
+
+    Window layout (n_history_steps=4, frame_gap=30):
+        index 0: t − 4s  (oldest history)
+        index 1: t − 3s
+        index 2: t − 2s
+        index 3: t − 1s
+        index 4: t_now   (current frame)
+
+    Regression target:  ΔP = P(t_now) − P(t − 4s)
+    Classification target: C = 1 if task completed, else 0
+    """
+
+    n_history_steps: int = 4  # number of history frames (excl. current)
+
+    def __post_init__(self):
+        # Override SARM's bidirectional settings for causal UDRM
+        self.n_obs_steps = self.n_history_steps
+        self.max_rewind_steps = 0
+        self.rewind_probability = 0.0
+        super().__post_init__()
+
     def get_optimizer_preset(self) -> AdamWConfig:
-        """Get default optimizer configuration for SARM training."""
         return AdamWConfig(
             lr=5e-5,
             weight_decay=1e-3,
@@ -189,7 +230,6 @@ class SARMConfig(PreTrainedConfig):
         )
 
     def get_scheduler_preset(self) -> CosineDecayWithWarmupSchedulerConfig:
-        """Get default learning rate scheduler configuration."""
         return CosineDecayWithWarmupSchedulerConfig(
             peak_lr=5e-5,
             decay_lr=5e-6,
@@ -202,17 +242,12 @@ class SARMConfig(PreTrainedConfig):
 
     @property
     def uses_dual_heads(self) -> bool:
-        """Whether the model uses dual heads (dense_only or dual annotation modes)."""
-        return self.annotation_mode in ["dense_only", "dual"]
+        return False  # UDRM doesn't use SARM's stage/subtask dual heads
 
     @property
     def num_frames(self) -> int:
-        """Total number of frames in sequence.
-
-        For training: 1 + n_obs_steps + max_rewind_steps
-        The sequence is: [obs_frames (n_obs_steps + 1)] + [rewind_frames (max_rewind_steps)]
-        """
-        return 1 + self.n_obs_steps + self.max_rewind_steps
+        """Total frames = n_history_steps + 1 (current). No rewind."""
+        return self.n_history_steps + 1
 
     @property
     def max_length(self) -> int:
@@ -220,28 +255,16 @@ class SARMConfig(PreTrainedConfig):
 
     @property
     def observation_delta_indices(self) -> list[int]:
-        """Bidirectional frame sampling centered on target frame.
+        """Causal frame sampling: history + current, no future, no rewind.
 
-        Example with n_obs_steps=8, gap=30:
-        Before: [-120, -90, -60, -30]  (4 frames)
-        Current: [0]                   (1 frame)
-        After:  [30, 60, 90, 120]      (4 frames)
-        Total: 9 frames
+        Example with n_history_steps=4, frame_gap=30:
+            [-120, -90, -60, -30, 0]
+        Total: 5 frames
         """
-        half_steps = self.n_obs_steps // 2
-
-        past_deltas = [-self.frame_gap * i for i in range(half_steps, 0, -1)]
-        future_deltas = [self.frame_gap * i for i in range(1, half_steps + 1)]
-        obs_deltas = past_deltas + [0] + future_deltas
-
-        # Rewind placeholders
-        rewind_deltas = [-self.frame_gap * (i + 1) for i in range(self.max_rewind_steps)]
-
-        return obs_deltas + rewind_deltas
+        return [-self.frame_gap * i for i in range(self.n_history_steps, -1, -1)]
 
     @property
     def action_delta_indices(self) -> None:
-        """SARM is a reward model, not an action policy."""
         return None
 
     @property

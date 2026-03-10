@@ -16,11 +16,13 @@
 
 """SARM Processor for encoding images/text and generating stage+tau targets."""
 
+import logging
 import random
 from typing import Any
 
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 import torch
 from faker import Faker
 from PIL import Image
@@ -92,13 +94,140 @@ class SARMEncodingProcessorStep(ProcessorStep):
             self.config.device if self.config.device else "cuda" if torch.cuda.is_available() else "cpu"
         )
 
-        self.clip_model = CLIPModel.from_pretrained("openai/clip-vit-base-patch32")
-        self.clip_processor = CLIPProcessor.from_pretrained("openai/clip-vit-base-patch32", use_fast=True)
+        # NOTE: offline-friendly CLIP loading.
+        # We set local_files_only=True to avoid任何网络请求；要求本地缓存里已经有该模型
+        #（例如你之前运行过 gen_video_feature.py 或其它用到 openai/clip-vit-base-patch32 的脚本）。
+        try:
+            self.clip_model = CLIPModel.from_pretrained(
+                "openai/clip-vit-base-patch32",
+                local_files_only=True,
+            )
+            self.clip_processor = CLIPProcessor.from_pretrained(
+                "openai/clip-vit-base-patch32",
+                use_fast=True,
+                local_files_only=True,
+            )
+        except OSError as e:
+            raise RuntimeError(
+                "无法在本地找到 CLIP 模型 'openai/clip-vit-base-patch32'，"
+                "且当前处于离线环境。\n"
+                "请在一台可以访问 huggingface.co 的机器上先运行一次：\n"
+                "  from transformers import CLIPModel, CLIPProcessor\n"
+                "  CLIPModel.from_pretrained('openai/clip-vit-base-patch32')\n"
+                "  CLIPProcessor.from_pretrained('openai/clip-vit-base-patch32')\n"
+                "以将权重缓存到本地，然后再拷贝 ~/.cache/huggingface 到当前环境。"
+            ) from e
+
         self.clip_model.to(self.device)
         self.clip_model.eval()
 
         self.verbs = ["move", "grasp", "rotate", "push", "pull", "slide", "lift", "place"]
         self.fake = Faker()
+
+        # ---- UDRM: load global progress lookup table from parquet ----
+        # Indexed by absolute frame index. Used to compute interval-wise ΔP classes.
+        self._progress_lookup: np.ndarray | None = None
+        if dataset_meta is not None:
+            self._progress_lookup = self._load_progress_lookup(dataset_meta)
+
+    @staticmethod
+    def _load_progress_lookup(dataset_meta) -> np.ndarray | None:
+        """Load the 'progress' column from all data parquet files into a flat array.
+
+        Returns None if the dataset does not contain a 'progress' column.
+        The array is indexed by the global frame index.
+        """
+        data_dir = dataset_meta.root / "data"
+        parquet_files = sorted(data_dir.rglob("file-*.parquet"))
+        if not parquet_files:
+            return None
+
+        # Peek at the first file to check if 'progress' column exists
+        first_schema = pq.read_schema(parquet_files[0])
+        if "progress" not in first_schema.names:
+            logging.info("No 'progress' column in dataset; UDRM progress_gain will not be available.")
+            return None
+
+        # Read all files, collect (index, progress) pairs
+        all_rows: list[pd.DataFrame] = []
+        for pf in parquet_files:
+            table = pq.read_table(pf, columns=["index", "progress"])
+            all_rows.append(table.to_pandas())
+
+        df = pd.concat(all_rows, ignore_index=True).sort_values("index")
+        total_frames = int(df["index"].max()) + 1
+
+        progress = np.zeros(total_frames, dtype=np.float32)
+        progress[df["index"].to_numpy()] = df["progress"].to_numpy(dtype=np.float32)
+
+        logging.info(
+            f"Loaded progress lookup table: {total_frames} frames, "
+            f"min={progress.min():.4f}, max={progress.max():.4f}"
+        )
+        return progress
+
+    def _compute_interval_targets(
+        self,
+        frame_indices: np.ndarray,
+        episode_indices: np.ndarray,
+        eps: float = 1e-3,
+    ) -> torch.Tensor:
+        """Compute 4-way interval targets {-1, 0, 1} from progress for UDRM.
+
+        Window layout (n_history_steps=4):
+            frames:   [t-4s, t-3s, t-2s, t-1s, t_now]
+            indices:   0      1      2      3      4
+
+        For each adjacent pair (i -> i+1), we compute:
+            ΔP_i = P(frame_{i+1}) - P(frame_i)
+            y_i =  1  if  ΔP_i >  eps   (positive progress)
+                 = -1  if  ΔP_i < -eps   (negative progress)
+                 =  0  otherwise         (no significant change)
+
+        Args:
+            frame_indices: (B,) absolute frame indices of the current frame (t_now)
+            episode_indices: (B,) episode indices
+            eps: Threshold for treating progress change as positive/negative.
+
+        Returns:
+            interval_targets: (B, n_history_steps) tensor with values in {-1, 0, 1}.
+        """
+        assert self._progress_lookup is not None, "Progress lookup must be loaded before computing targets."
+
+        n_history = getattr(self.config, "n_history_steps", self.config.n_obs_steps)
+        gap = self.config.frame_gap
+
+        B = len(frame_indices)
+        targets = np.zeros((B, n_history), dtype=np.int64)
+
+        for row_idx, (frame_idx, ep_idx) in enumerate(zip(frame_indices, episode_indices, strict=True)):
+            frame_idx = int(frame_idx)
+            ep_idx = int(ep_idx)
+            ep_start = int(self.dataset_meta.episodes[ep_idx]["dataset_from_index"])
+            ep_end = int(self.dataset_meta.episodes[ep_idx]["dataset_to_index"])
+
+            # Build absolute indices for [t-4s, ..., t_now] with clamping
+            abs_indices: list[int] = []
+            for step in range(n_history, -1, -1):  # 4,3,2,1,0 → [-4s..0]
+                delta = -step * gap
+                target_idx = frame_idx + delta
+                clamped_idx = max(ep_start, min(ep_end - 1, target_idx))
+                abs_indices.append(clamped_idx)
+
+            # Compute ΔP and classify into {-1,0,1}
+            for i in range(n_history):
+                p0 = self._progress_lookup[abs_indices[i]]
+                p1 = self._progress_lookup[abs_indices[i + 1]]
+                d_p = float(p1 - p0)
+                if d_p > eps:
+                    cls = 1
+                elif d_p < -eps:
+                    cls = -1
+                else:
+                    cls = 0
+                targets[row_idx, i] = cls
+
+        return torch.tensor(targets, dtype=torch.int64)
 
     def _find_episode_for_frame(self, frame_idx: int) -> int:
         """Find the episode index for a given frame index."""
@@ -234,8 +363,17 @@ class SARMEncodingProcessorStep(ProcessorStep):
             if valid_len < total_frames:
                 image[b_idx, valid_len:] = 0  # Zero out frames beyond valid length
 
-        # Encode images with CLIP
+        # Encode images / or reuse offline-encoded CLIP features
+        if "video_features" in observation:
+            # 直接用预编码特征，跳过 CLIP
+            vf = observation["video_features"]
+            if isinstance(vf, torch.Tensor):
+                video_features = vf.float()
+            else:
+                video_features = torch.tensor(vf, dtype=torch.float32)
+        else:
         video_features = self._encode_images_batch(image)
+
         observation["video_features"] = video_features
 
         state_key = self.config.state_key
@@ -302,6 +440,23 @@ class SARMEncodingProcessorStep(ProcessorStep):
                         frame_indices, episode_indices, lengths, rewind_steps, episodes_df, "dense"
                     )
                 observation["dense_targets"] = dense_targets
+
+        # ---- UDRM: pass progress and compute interval targets on the fly ----
+        # progress: absolute progress at the current frame (from dataset)
+        progress_data = comp_data.get("progress")
+        if progress_data is not None:
+            if isinstance(progress_data, torch.Tensor):
+                progress_tensor = progress_data.float()
+            else:
+                progress_tensor = torch.tensor(progress_data, dtype=torch.float32)
+            if progress_tensor.ndim == 0:
+                progress_tensor = progress_tensor.unsqueeze(0)
+            observation["progress"] = progress_tensor
+
+        # interval_targets: computed on the fly from the lookup table
+        # For 5-frame window, produce 4 interval labels in {-1,0,1}.
+        if self._progress_lookup is not None:
+            observation["interval_targets"] = self._compute_interval_targets(frame_indices, episode_indices)
 
         new_transition[TransitionKey.OBSERVATION] = observation
         return new_transition

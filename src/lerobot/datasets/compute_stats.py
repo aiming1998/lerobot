@@ -538,6 +538,7 @@ def _validate_stat_value(value: np.ndarray, key: str, feature_key: str) -> None:
         )
 
     if value.ndim == 0:
+        print(f"Value: {value}, Key: {key}, Feature Key: {feature_key}")
         raise ValueError("Number of dimensions must be at least 1, and is 0 instead.")
 
     if key == "count" and value.shape != (1,):

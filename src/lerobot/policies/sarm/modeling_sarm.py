@@ -792,3 +792,337 @@ def compute_stage_loss(stage_logits: torch.Tensor, target_stages: torch.Tensor) 
     # Clamp target stage indices to valid range [0, num_stages-1]
     target_stages_flat = target_stages.reshape(-1).clamp(0, num_stages - 1)
     return F.cross_entropy(stage_logits_flat, target_stages_flat)
+
+
+class FocalLoss(nn.Module):
+    """Binary focal loss for success classification head."""
+
+    def __init__(self, alpha: float = 1.0, gamma: float = 2.0, reduction: str = "mean"):
+        super().__init__()
+        self.alpha = alpha
+        self.gamma = gamma
+        self.reduction = reduction
+
+    def forward(
+        self,
+        logits: torch.Tensor,  # (B,)
+        targets: torch.Tensor,  # (B,) 0/1
+    ) -> torch.Tensor:
+        probs = torch.sigmoid(logits)
+        ce = F.binary_cross_entropy_with_logits(logits, targets, reduction="none")
+        p_t = probs * targets + (1.0 - probs) * (1.0 - targets)
+        loss = self.alpha * (1.0 - p_t) ** self.gamma * ce
+
+        if self.reduction == "mean":
+            return loss.mean()
+        elif self.reduction == "sum":
+            return loss.sum()
+        return loss
+
+
+def build_udrm_targets(
+    progress: torch.Tensor,  # (B,) per-sample progress in [0, 1]
+    success_eps: float = 1e-3,
+) -> torch.Tensor:
+    """Build UDRM classification targets from per-sample progress.
+
+    In SARM's windowed sampling each training sample has a single progress
+    value (the progress at the center/current frame of the 13-frame window).
+
+    Classification target:
+        C = 1  if  progress >= 1 - eps   (task completed)
+        C = 0  otherwise
+
+    This enforces the "Progress=1 ↔ Classification=1" coupling.
+
+    Args:
+        progress: Per-sample progress values in [0, 1], shape (B,).
+        success_eps: Threshold for treating progress as "success".
+
+    Returns:
+        cls_target: (B,) float tensor with 0/1 success labels.
+    """
+    return (progress >= (1.0 - success_eps)).float()
+
+
+class TemporalAdvantageTransformer(nn.Module):
+    """Unified temporal transformer with multi-interval heads for UDRM.
+
+    Takes a T-frame causal context window (history + current) and produces:
+        - Interval logits for each adjacent pair of frames:
+            [t-4s→t-3s, t-3s→t-2s, t-2s→t-1s, t-1s→t_now]
+            Each interval has 3 classes: {-1, 0, 1}.
+        - A global success logit for the current frame (0/1).
+
+    Inputs:
+        - video_features: (B, T, D_v) - CLIP-encoded image sequence
+        - state_features: (B, T, D_s) - robot state sequence
+        - text_features:  (B, D_t)    - CLIP-encoded task description
+        - lengths:        (B,)        - valid sequence lengths
+
+    Outputs:
+        - interval_logits: (B, T-1, 3)  per-interval 3-way logits
+        - cls_logits:      (B,)         success classification logits
+    """
+
+    def __init__(
+        self,
+        video_dim: int = 512,
+        state_dim: int = 32,
+        text_dim: int = 512,
+        d_model: int = 512,
+        n_heads: int = 8,
+        n_layers: int = 8,
+        dropout: float = 0.1,
+        center_idx: int = 4,
+    ):
+        super().__init__()
+        # For causal UDRM: current frame (delta=0) is typically the LAST frame
+        # in window layout [t-4s, t-3s, t-2s, t-1s, t_now]
+        # so center_idx = n_history_steps = 4
+        self.center_idx = center_idx
+
+        self.video_proj = nn.Linear(video_dim, d_model)
+        self.state_proj = nn.Linear(state_dim, d_model)
+        self.text_proj = nn.Linear(text_dim, d_model)
+
+        enc_layer = nn.TransformerEncoderLayer(
+            d_model=d_model,
+            nhead=n_heads,
+            dim_feedforward=4 * d_model,
+            dropout=dropout,
+            batch_first=True,
+        )
+        self.transformer = nn.TransformerEncoder(enc_layer, num_layers=n_layers)
+
+        # Head A: interval classification – 3-way logits for each adjacent pair
+        # Input features are concat[h_t, h_{t+1}] → dim = 2 * d_model
+        self.interval_head = nn.Linear(2 * d_model, 3)
+        # Head B: success classification (predicts whether task is complete at t_now)
+        self.cls_head = nn.Linear(d_model, 1)
+
+    def forward(
+        self,
+        video_features: torch.Tensor,  # (B, T, D_v)
+        state_features: torch.Tensor,  # (B, T, D_s)
+        text_features: torch.Tensor,  # (B, D_t)
+        lengths: torch.Tensor,  # (B,)
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        B, T, _ = video_features.shape
+        device = video_features.device
+        lengths = lengths.to(device)
+
+        v = self.video_proj(video_features)
+        s = self.state_proj(state_features)
+        t = self.text_proj(text_features).unsqueeze(1).expand(B, T, -1)
+
+        x = v + s + t  # (B, T, D)
+
+        # Padding mask: True for positions to mask
+        t_idx = torch.arange(T, device=device).unsqueeze(0).expand(B, T)
+        pad_mask = t_idx >= lengths.unsqueeze(1)
+
+        h = self.transformer(x, src_key_padding_mask=pad_mask)  # (B, T, D)
+
+        # Interval features from adjacent pairs: concat[h_t, h_{t+1}]
+        if T < 2:
+            raise ValueError(f"TemporalAdvantageTransformer expects T>=2, got T={T}.")
+        pair_feats = torch.cat([h[:, :-1, :], h[:, 1:, :]], dim=-1)  # (B, T-1, 2D)
+        interval_logits = self.interval_head(pair_feats)  # (B, T-1, 3)
+
+        # Success head uses the current frame (typically the last frame in the window)
+        center_idx = min(self.center_idx, T - 1)
+        h_center = h[:, center_idx, :]  # (B, D)
+        cls_logits = self.cls_head(h_center).squeeze(-1)  # (B,)
+        return interval_logits, cls_logits
+
+
+class SARMUDRMRewardModel(PreTrainedPolicy):
+    """UDRM variant of SARM using a unified temporal transformer.
+
+    Differences from SARMRewardModel:
+        - Uses per-frame `progress` signals as supervision.
+        - Trains:
+            * Interval head: 4 × 3-way classification over adjacent frame pairs.
+            * Success head:  C_t ∈ {0, 1}, strongly tied to Progress≈1 / end-of-episode.
+        - Reuses the same CLIP-based pre-processing as SARM (via SARM processors).
+    """
+
+    name = "sarm_udrm"
+    config_class = SARMConfig
+
+    def __init__(self, config: SARMConfig, dataset_stats: dict | None = None, dataset_meta=None):
+        super().__init__(config, dataset_stats)
+        self.config = config
+        self.dataset_stats = dataset_stats
+        self.device = torch.device(
+            config.device if config.device else "cuda" if torch.cuda.is_available() else "cpu"
+        )
+
+        # For causal UDRM: current frame is the LAST position in the window
+        # n_history_steps defaults to n_obs_steps (set by SARMUDRMConfig.__post_init__)
+        n_history = getattr(config, "n_history_steps", config.n_obs_steps)
+        self.model = TemporalAdvantageTransformer(
+            video_dim=config.image_dim,
+            state_dim=config.max_state_dim,
+            text_dim=config.text_dim,
+            d_model=config.hidden_dim,
+            n_heads=config.num_heads,
+            n_layers=config.num_layers,
+            dropout=config.dropout,
+            center_idx=n_history,  # current frame at the last position
+        ).to(self.device)
+
+        self.focal_loss = FocalLoss(alpha=2.0, gamma=2.0, reduction="mean")
+        self.lambda_interval = 1.0
+        self.lambda_cls = 1.0
+
+        logging.info(f"SARM-UDRM initialized on {self.device}")
+
+    def to(self, device):
+        super().to(device)
+        self.device = device if isinstance(device, torch.device) else torch.device(device)
+        self.model.to(self.device)
+        return self
+
+    def train(self, mode: bool = True):
+        super().train(mode)
+        self.model.train(mode)
+        return self
+
+    def eval(self):
+        return self.train(False)
+
+    def parameters(self):
+        return self.model.parameters()
+
+    def get_optim_params(self):
+        return self.parameters()
+
+    def reset(self):
+        # Not used for reward models
+        pass
+
+    def predict_action_chunk(self, batch: dict[str, Tensor]) -> Tensor:
+        raise NotImplementedError("UDRM does not predict actions.")
+
+    def select_action(self, batch: dict[str, Tensor]) -> Tensor:
+        raise NotImplementedError("UDRM does not select actions.")
+
+    def forward(self, batch):
+        """Forward pass for UDRM reward model training.
+
+        Expects same pre-processed batch structure as SARMRewardModel, plus:
+            observation["progress"]:         (B,) absolute progress at center frame
+            observation["interval_targets"]: (B, 4) interval labels in {-1, 0, 1}
+
+        The model uses the full T-frame context to predict:
+            - interval_logits: (B, 4, 3)  per-interval 3-way logits
+            - cls_logits:      (B,)       success logits (classification target from progress)
+
+        Loss:
+            L = λ_interval · CE(interval_logits, interval_targets)
+              + λ_cls      · FocalLoss(cls_logits, C)
+            where C = 1 if progress ≈ 1, else 0.
+        """
+        observation = batch.get(OBS_STR, batch)
+
+        video_features = observation["video_features"].to(self.device)
+        text_features = observation["text_features"].to(self.device)
+        state_features = observation.get("state_features")
+        lengths = observation.get("lengths")
+
+        B, T, _ = video_features.shape
+
+        if state_features is None:
+            state_features = torch.zeros(B, T, self.config.max_state_dim, device=self.device)
+        else:
+            state_features = state_features.to(self.device)
+            state_features = pad_state_to_max_dim(state_features, self.config.max_state_dim)
+
+        if lengths is None:
+            lengths = torch.full((B,), T, dtype=torch.int32, device=self.device)
+        else:
+            lengths = lengths.to(self.device)
+
+        # Handle text embeddings shape: (B, E) or (B, T, E) -> global text embedding
+        if text_features.dim() == 3:
+            text_emb = text_features[:, 0, :].to(self.device)
+        else:
+            text_emb = text_features.to(self.device)
+
+        # --- Interval targets: 4 intervals × {-1, 0, 1} ---
+        if "interval_targets" not in observation:
+            raise ValueError(
+                "UDRM requires 'interval_targets' in the observation. "
+                "Make sure the processor computes interval-wise labels from progress."
+            )
+
+        interval_targets = observation["interval_targets"].to(self.device)
+        if interval_targets.dim() == 1:
+            interval_targets = interval_targets.unsqueeze(1)  # (B,) -> (B, 1)
+
+        # --- Classification target: from absolute progress ---
+        if "progress" not in observation:
+            raise ValueError(
+                "UDRM requires 'progress' in the observation for the classification head. "
+                "Make sure you have attached progress to the dataset."
+            )
+
+        progress = observation["progress"].to(self.device).float()
+        if progress.dim() == 2:
+            progress = progress.squeeze(-1)
+        if progress.dim() == 0:
+            progress = progress.unsqueeze(0)
+
+        # C = 1 if progress ≈ 1 (task completed)
+        cls_target = build_udrm_targets(progress)  # (B,)
+
+        # Forward through the unified transformer
+        interval_logits, cls_logits = self.model(
+            video_features=video_features,
+            state_features=state_features,
+            text_features=text_emb,
+            lengths=lengths,
+        )
+
+        # Interval classification loss (3-way CE on {-1,0,1} mapped to {0,1,2})
+        B_int, T_int, C_int = interval_logits.shape
+        if C_int != 3:
+            raise ValueError(f"Expected 3 classes for interval logits, got {C_int}.")
+        if interval_targets.shape[0] != B_int or interval_targets.shape[1] != T_int:
+            raise ValueError(
+                f"interval_targets shape {interval_targets.shape} does not match logits {interval_logits.shape}."
+            )
+        # Map {-1, 0, 1} to {0, 1, 2} for cross_entropy
+        interval_targets_mapped = interval_targets + 1  # {-1,0,1} -> {0,1,2}
+        interval_targets_flat = interval_targets_mapped.view(-1)  # (B*(T-1),)
+        interval_logits_flat = interval_logits.view(-1, 3)  # (B*(T-1), 3)
+        interval_loss = F.cross_entropy(interval_logits_flat, interval_targets_flat)
+
+        # Success classification loss (Focal) — enforces Progress=1 ↔ Classification=1
+        cls_loss = self.focal_loss(cls_logits, cls_target)
+
+        total_loss = self.lambda_interval * interval_loss + self.lambda_cls * cls_loss
+
+        output_dict = {
+            "total_loss": float(total_loss.item()),
+            "udrm_interval_loss": float(interval_loss.item()),
+            "udrm_cls_loss": float(cls_loss.item()),
+        }
+        #打印loss
+        print(f"interval_loss: {interval_loss.item()}, cls_loss: {cls_loss.item()}")
+        return total_loss, output_dict
+
+    @torch.no_grad()
+    def calculate_gain_and_success(self, *args, **kwargs):
+        """Deprecated helper kept for backwards compatibility.
+
+        The updated UDRM uses interval-wise classification instead of scalar gain
+        regression, so this method is no longer implemented.
+        """
+        raise NotImplementedError(
+            "SARM-UDRM now predicts interval-wise {-1,0,1} classes instead of a scalar gain. "
+            "Use the model.forward outputs directly for inference."
+        )
+

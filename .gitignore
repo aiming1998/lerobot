@@ -177,3 +177,5 @@ outputs/
 *.urdf
 *.xml
 *.part
+inference_visualization/
+inference_visualization_*
